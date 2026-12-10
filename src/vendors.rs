@@ -58,6 +58,27 @@ pub fn scan() -> (Vec<Device>, Vec<String>) {
     (found, silent)
 }
 
+/// What every HID interface looks like, without any serial number.
+pub fn report() -> String {
+    let mut out = String::new();
+    for i in interfaces() {
+        let Some((vid, pid)) = i.ids() else { continue };
+        let part = i.path.find("&mi_").and_then(|n| i.path.get(n + 1..n + 6)).unwrap_or("-");
+        let Some(hid) = Hid::open(&i) else {
+            out += &format!("{vid:04x}:{pid:04x} {part} cannot open\n");
+            continue;
+        };
+        let c = &hid.caps;
+        let answer = if vid == 0x046d { Answer::Unknown } else { ask(&i, &hid, vid, pid) };
+        out += &format!(
+            "{vid:04x}:{pid:04x} {part} \"{}\" usage={:04x}/{:04x} in={} out={} feature={} {answer:?} standard={:?}\n",
+            hid.name(), c.UsagePage, c.Usage, c.InputReportByteLength, c.OutputReportByteLength,
+            c.FeatureReportByteLength, hid.standard_battery(),
+        );
+    }
+    out
+}
+
 const RAZER: u16 = 0x1532;
 const STEELSERIES: u16 = 0x1038;
 const LAMZU: u16 = 0x373e;

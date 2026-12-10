@@ -117,6 +117,50 @@ pub struct Connected {
     pub name: String,
 }
 
+/// Battery, connection and name of each Bluetooth node, without any address.
+pub fn report() -> String {
+    let (keys, f) = (requested(), filter());
+    let mut out = String::new();
+    unsafe {
+        let (mut count, mut objs) = (0u32, null_mut());
+        let hr = DevGetObjects(
+            DevObjectTypeDevice,
+            DevQueryFlagNone as u32,
+            keys.len() as u32,
+            keys.as_ptr(),
+            f.len() as u32,
+            f.as_ptr(),
+            &mut count,
+            &mut objs,
+        );
+        if hr < 0 || objs.is_null() {
+            return format!("query failed {hr:x}\n");
+        }
+        for o in std::slice::from_raw_parts(objs, count as usize) {
+            let id = from_wide(o.pszObjectId).to_uppercase();
+            if !id.starts_with("BTH") || o.pProperties.is_null() {
+                continue;
+            }
+            let props = std::slice::from_raw_parts(o.pProperties, o.cPropertyCount as usize);
+            let byte = |k, ty| find(props, k, ty, 1).map(|p| *(p.Buffer as *const u8));
+            // "BTHENUM", then the service id or "DEV": the rest holds the address.
+            let mut parts = id.split(['\\', '_']);
+            let (bus, node) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let name = find(props, &DEVPKEY_Device_FriendlyName, DEVPROP_TYPE_STRING, 2)
+                .or_else(|| find(props, &DEVPKEY_NAME, DEVPROP_TYPE_STRING, 2))
+                .map_or(String::new(), |p| text(p));
+            out += &format!(
+                "{bus} {node} \"{name}\" present={:?} connected={:?} battery={:?}\n",
+                byte(&PRESENT, DEVPROP_TYPE_BOOLEAN),
+                byte(&CONNECTED, DEVPROP_TYPE_BOOLEAN),
+                byte(&BATTERY, DEVPROP_TYPE_BYTE),
+            );
+        }
+        DevFreeObjects(count, objs);
+    }
+    out
+}
+
 pub fn scan() -> (Vec<Device>, Vec<Connected>) {
     let (keys, f) = (requested(), filter());
     let mut groups: Vec<Group> = Vec::new();

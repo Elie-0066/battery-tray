@@ -7,6 +7,7 @@
 use crate::bluetooth::Connected;
 use crate::device::{Device, Kind};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::Mutex;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use windows::core::{Result, RuntimeType, GUID};
@@ -35,6 +36,29 @@ static OWNER: AtomicU64 = AtomicU64::new(0);
 /// Reads failed in a row.
 static FAILURES: AtomicU32 = AtomicU32::new(0);
 
+/// What happened last time, for the diagnostic report.
+static LOG: Mutex<String> = Mutex::new(String::new());
+
+fn note(text: String) {
+    if let Ok(mut log) = LOG.lock() {
+        *log += &text;
+        log.push('\n');
+    }
+}
+
+/// Forgets past failures, so that the next read really tries.
+pub fn retry() {
+    FAILURES.store(0, SeqCst);
+}
+
+/// Reads again and explains every step.
+pub fn report(d: &Connected) -> String {
+    retry();
+    LOG.lock().unwrap().clear();
+    let result = read(d).map(|d| (d.percent, d.charging));
+    format!("{}result: {result:?}\n", std::mem::take(&mut *LOG.lock().unwrap()))
+}
+
 pub fn is_candidate(d: &Connected) -> bool {
     let name = d.name.to_lowercase();
     d.address >> 24 == PREFIX || name.contains("razer") || name.contains("kraken")
@@ -48,6 +72,7 @@ pub fn read(d: &Connected) -> Option<Device> {
         FAILURES.store(failures.wrapping_add(1), SeqCst);
         return None;
     }
+    LOG.lock().unwrap().clear();
     let known = if OWNER.load(SeqCst) == d.address { LE_ADDRESS.load(SeqCst) } else { 0 };
     let le = if known != 0 { Some(known) } else { find(d.address) };
     match le.and_then(battery) {
@@ -100,27 +125,45 @@ fn find(classic: u64) -> Option<u64> {
         move |_, args| {
             let args = args.ok()?;
             for m in args.Advertisement()?.GetManufacturerDataByCompanyId(COMPANY)? {
-                // Must be this very headset, not a neighbor's.
-                if advertised_address(&bytes(&m.Data()?)?) == Some(classic) {
-                    let _ = tx.send(args.BluetoothAddress()?);
-                }
+                let exact = advertised_address(&bytes(&m.Data()?)?) == Some(classic);
+                let _ = tx.send((args.BluetoothAddress()?, exact));
             }
             Ok(())
         },
     );
     watcher.Received(&handler).ok()?;
-    watcher.Start().ok()?;
-    let found = rx.recv_timeout(Duration::from_secs(6)).ok();
+    if let Err(e) = watcher.Start() {
+        note(format!("scan refused: {:x}", e.code().0));
+        return None;
+    }
+    let end = Instant::now() + Duration::from_secs(8);
+    let mut seen: Vec<u64> = Vec::new();
+    let mut found = None;
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        let Ok((address, exact)) = rx.recv_timeout(left) else { break };
+        if exact {
+            found = Some(address);
+            break;
+        }
+        if !seen.contains(&address) {
+            seen.push(address);
+        }
+    }
     let _ = watcher.Stop();
-    found
+    note(format!("scan: exact match {}, other Razer devices {}", found.is_some(), seen.len()));
+    // Without an exact match, a lone Razer device nearby is most likely the right one.
+    found.or(if seen.len() == 1 { seen.pop() } else { None })
 }
 
 fn battery(address: u64) -> Option<(u8, bool)> {
-    let device = wait(BluetoothLEDevice::FromBluetoothAddressAsync(address))?;
+    let device = wait(BluetoothLEDevice::FromBluetoothAddressAsync(address));
+    note(format!("device opened: {}", device.is_some()));
+    let device = device?;
     // The first attempt commonly fails while the link is being set up.
     let mut result = None;
     for _ in 0..3 {
         let services = wait(device.GetGattServicesForUuidWithCacheModeAsync(SERVICE, BluetoothCacheMode::Uncached));
+        note(format!("services: {:?}", services.as_ref().and_then(|s| Some((s.Status().ok()?.0, s.Services().ok()?.Size().ok()?)))));
         if let Some(service) = services.and_then(|s| s.Services().ok()?.GetAt(0).ok()) {
             result = query(&service);
             let _ = service.Close();
@@ -139,7 +182,9 @@ fn query(service: &GattDeviceService) -> Option<(u8, bool)> {
         let found = wait(service.GetCharacteristicsForUuidWithCacheModeAsync(id, BluetoothCacheMode::Uncached))?;
         found.Characteristics().ok()?.GetAt(0).ok()
     };
-    let (write, notify) = (characteristic(WRITE)?, characteristic(NOTIFY)?);
+    let (write, notify) = (characteristic(WRITE), characteristic(NOTIFY));
+    note(format!("characteristics: {} {}", write.is_some(), notify.is_some()));
+    let (write, notify) = (write?, notify?);
     let (tx, rx) = channel();
     let handler = TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(move |_, args| {
         let _ = tx.send(bytes(&args.ok()?.CharacteristicValue()?)?);
@@ -149,6 +194,7 @@ fn query(service: &GattDeviceService) -> Option<(u8, bool)> {
     let enabled = wait(notify.WriteClientCharacteristicConfigurationDescriptorAsync(
         GattClientCharacteristicConfigurationDescriptorValue::Notify,
     ));
+    note(format!("notifications: {:?}", enabled.map(|e| e.0)));
     let mut result = None;
     if enabled == Some(GattCommunicationStatus::Success) {
         if let Some(percent) = request(&write, &rx, GET_BATTERY, 3).filter(|p| *p <= 100) {

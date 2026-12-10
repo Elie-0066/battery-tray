@@ -23,7 +23,10 @@ use windows_sys::core::w;
 use windows_sys::Win32::Devices::DeviceQuery::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::LibraryLoader::*;
+use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Accessibility::*;
@@ -34,11 +37,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_RESULT: u32 = WM_APP + 1; // a scan is waiting in RESULT
 const WM_CHANGED: u32 = WM_APP + 2; // some Bluetooth state changed
+const WM_REPORT: u32 = WM_APP + 3; // a report is waiting in REPORT
 const TIMER_DEBOUNCE: usize = 1;
 const TIMER_POLL: usize = 2;
 const TIMER_RETRY: usize = 3;
 /// Only while a device that must be asked for its battery is present.
 const POLL_MS: u32 = 5 * 60 * 1000;
+/// A silent device is asked again sooner, a few times.
+const RETRY_MS: u32 = 20 * 1000;
+const MAX_RETRIES: u8 = 4;
 /// Missed reads before a sleeping device is considered off.
 const MAX_MISSES: u8 = 6;
 
@@ -46,6 +53,7 @@ const CMD_REFRESH: usize = 1;
 const CMD_STARTUP: usize = 2;
 const CMD_QUIT: usize = 3;
 const CMD_SETTINGS: usize = 4;
+const CMD_REPORT: usize = 5;
 
 const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const THEME_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
@@ -70,6 +78,7 @@ thread_local! {
     static HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(null_mut()) };
     static EXTENT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static HOVER: Cell<bool> = const { Cell::new(false) };
+    static RETRIES: Cell<u8> = const { Cell::new(0) };
     static RESCAN: Cell<bool> = const { Cell::new(false) };
     static DEVICES: RefCell<Vec<Device>> = const { RefCell::new(Vec::new()) };
     static POLLED: RefCell<Vec<(Device, u8)>> = const { RefCell::new(Vec::new()) };
@@ -159,6 +168,47 @@ fn start_scan() {
     });
 }
 
+static REPORT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Describes the connected devices, to find out why one is missing.
+fn start_report() {
+    std::thread::spawn(|| {
+        let mut out = format!("BatteryTray {}\n\n[Bluetooth]\n", env!("CARGO_PKG_VERSION"));
+        out += &bluetooth::report();
+        let (known, unknown) = bluetooth::scan();
+        out += &format!("battery known: {}, unknown: {}\n\n[Razer headset]\n", known.len(), unknown.len());
+        for h in unknown.iter().filter(|h| razer_ble::is_candidate(h)) {
+            out += &razer_ble::report(h);
+        }
+        out += "\n[USB]\n";
+        out += &vendors::report();
+        *REPORT.lock().unwrap() = Some(out);
+        unsafe { PostMessageW(MAIN.load(SeqCst), WM_REPORT, 0, 0) };
+    });
+}
+
+unsafe fn copy(text: &str) -> bool {
+    let chars = wide(&text.replace('\n', "\r\n"));
+    if OpenClipboard(MAIN.load(SeqCst)) == 0 {
+        return false;
+    }
+    let mut ok = false;
+    let memory = GlobalAlloc(GMEM_MOVEABLE, chars.len() * 2);
+    let p = if memory.is_null() { null_mut() } else { GlobalLock(memory) as *mut u16 };
+    if !p.is_null() {
+        std::ptr::copy_nonoverlapping(chars.as_ptr(), p, chars.len());
+        GlobalUnlock(memory);
+        EmptyClipboard();
+        // On success the clipboard owns the memory.
+        ok = !SetClipboardData(CF_UNICODETEXT as u32, memory).is_null();
+    }
+    if !ok && !memory.is_null() {
+        GlobalFree(memory);
+    }
+    CloseClipboard();
+    ok
+}
+
 fn publish(scan: Scan) {
     let last = scan.last;
     *RESULT.lock().unwrap() = Some(scan);
@@ -185,7 +235,11 @@ unsafe fn on_result(scan: Scan) {
         if known.is_empty() && scan.silent.is_empty() {
             KillTimer(main, TIMER_POLL);
         } else {
-            SetCoalescableTimer(main, TIMER_POLL, POLL_MS, None, POLL_MS / 10);
+            let retries = if scan.silent.is_empty() { 0 } else { RETRIES.get() + scan.last as u8 };
+            RETRIES.set(retries.min(MAX_RETRIES + 1));
+            let soon = (1..=MAX_RETRIES).contains(&retries);
+            let ms = if soon { RETRY_MS } else { POLL_MS };
+            SetCoalescableTimer(main, TIMER_POLL, ms, None, ms / 10);
         }
         all
     });
@@ -438,6 +492,7 @@ unsafe fn show_menu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("Refresh"));
     AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Settings..."));
+    AppendMenuW(menu, MF_STRING, CMD_REPORT, w!("Copy diagnostic report"));
     let check = if startup_enabled() { MF_CHECKED } else { 0 };
     AppendMenuW(menu, MF_STRING | check, CMD_STARTUP, w!("Start with Windows"));
     AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit"));
@@ -448,7 +503,11 @@ unsafe fn show_menu() {
     let cmd = TrackPopupMenu(menu, flags, p.x, p.y, 0, main, null());
     DestroyMenu(menu);
     match cmd as usize {
-        CMD_REFRESH => start_scan(),
+        CMD_REFRESH => {
+            razer_ble::retry();
+            start_scan();
+        }
+        CMD_REPORT => start_report(),
         CMD_SETTINGS => settings::open(),
         CMD_STARTUP => toggle_startup(),
         CMD_QUIT => {
@@ -492,6 +551,17 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let scan = RESULT.lock().unwrap().take();
             if let Some(scan) = scan {
                 on_result(scan);
+            }
+        }
+        WM_REPORT => {
+            let report = REPORT.lock().unwrap().take();
+            if let Some(report) = report {
+                let text = if copy(&report) {
+                    w!("The report is in the clipboard: paste it where you need it.\n\nIt lists your devices, without addresses or serial numbers.")
+                } else {
+                    w!("The report could not be copied. Please try again.")
+                };
+                MessageBoxW(hwnd, text, APP_NAME, MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
             }
         }
         // Bursts of events are merged into a single read.
