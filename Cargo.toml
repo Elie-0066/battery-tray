@@ -2,6 +2,7 @@
 name = "battery-tray"
 version = "1.0.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "Wireless mouse and headset battery levels in the Windows taskbar"
 

@@ -52,3 +52,7 @@ project path is too long: set `CARGO_TARGET_DIR` to a short folder.
 - `src/config.rs`: color rules and storage
 - `src/bluetooth.rs`: Bluetooth batteries
 - `src/logitech.rs`: Logitech HID++ batteries
+
+## License
+
+[MIT](LICENSE)
