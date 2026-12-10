@@ -81,9 +81,11 @@ pub unsafe fn open() {
         ..std::mem::zeroed()
     };
     RegisterClassW(&wc); // harmless when already registered
+    // Owned by the hidden main window, so that no taskbar button appears.
+    let owner = crate::MAIN.load(std::sync::atomic::Ordering::SeqCst);
     let window = CreateWindowExW(
         WS_EX_DLGMODALFRAME, w!("BatteryTraySettings"), w!("BatteryTray"), WS_CAPTION | WS_SYSMENU,
-        0, 0, 100, 100, null_mut(), null_mut(), instance, null(),
+        0, 0, 100, 100, owner, null_mut(), instance, null(),
     );
     if window.is_null() {
         return;
