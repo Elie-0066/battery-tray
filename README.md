@@ -1,5 +1,7 @@
 # BatteryTray
 
+(Was made for my GF but download it if u want)
+
 Shows the battery level of your mouse, headset and other wireless devices in the
 Windows 11 taskbar, just left of the notification area.
 
