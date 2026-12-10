@@ -1,82 +1,21 @@
 //! Wireless Logitech devices (USB receiver or cable) over HID++ 2.0.
 //! They are not Bluetooth: Windows ignores their battery, so we have to ask them.
 
-use crate::device::{from_wide, Device, Kind};
-use std::ptr::{null, null_mut};
-use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
-use windows_sys::Win32::Devices::HumanInterfaceDevice::*;
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Storage::FileSystem::*;
-use windows_sys::Win32::System::Threading::*;
-use windows_sys::Win32::System::IO::*;
+use crate::device::{Device, Kind};
+use crate::hid::{interfaces, Hid};
 
 const LONG_REPORT: u8 = 0x11;
 const LEN: usize = 20;
 const SOFTWARE_ID: u8 = 0x0b;
 
-struct Hid {
-    file: HANDLE,
-    event: HANDLE,
-}
+/// The "long" HID++ collection of an interface.
+struct Logitech(Hid);
 
-impl Drop for Hid {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.file);
-            CloseHandle(self.event);
-        }
-    }
-}
-
-impl Hid {
-    /// Opens the interface if it is the "long" HID++ collection.
-    unsafe fn open(path: *const u16) -> Option<Hid> {
-        let file = CreateFileW(
-            path,
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            null_mut(),
-        );
-        if file == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let hid = Hid { file, event: CreateEventW(null(), 1, 0, null()) };
-        let mut data: PHIDP_PREPARSED_DATA = 0;
-        if !HidD_GetPreparsedData(file, &mut data) {
-            return None;
-        }
-        let mut caps: HIDP_CAPS = std::mem::zeroed();
-        HidP_GetCaps(data, &mut caps);
-        HidD_FreePreparsedData(data);
-        (caps.UsagePage >= 0xff00
-            && caps.InputReportByteLength as usize == LEN
-            && caps.OutputReportByteLength as usize == LEN)
-            .then_some(hid)
-    }
-
-    /// Reads or writes one report, cancelled after `ms`.
-    unsafe fn io(&self, buf: &mut [u8; LEN], write: bool, ms: u32) -> bool {
-        let mut ov: OVERLAPPED = std::mem::zeroed();
-        ov.hEvent = self.event;
-        let ok = if write {
-            WriteFile(self.file, buf.as_ptr(), LEN as u32, null_mut(), &mut ov)
-        } else {
-            ReadFile(self.file, buf.as_mut_ptr(), LEN as u32, null_mut(), &mut ov)
-        };
-        if ok == 0 {
-            if GetLastError() != ERROR_IO_PENDING {
-                return false;
-            }
-            if WaitForSingleObject(self.event, ms) != WAIT_OBJECT_0 {
-                CancelIoEx(self.file, &ov);
-            }
-        }
-        let mut n = 0;
-        // Wait for the I/O to really end: `ov` and `buf` live on the stack.
-        GetOverlappedResult(self.file, &ov, &mut n, 1) != 0
+impl Logitech {
+    fn new(hid: Hid) -> Option<Logitech> {
+        let c = &hid.caps;
+        (c.UsagePage >= 0xff00 && c.InputReportByteLength as usize == LEN && c.OutputReportByteLength as usize == LEN)
+            .then_some(Logitech(hid))
     }
 
     fn call(&self, dev: u8, feature: u8, func: u8, params: &[u8]) -> Option<[u8; 16]> {
@@ -84,26 +23,24 @@ impl Hid {
         let mut msg = [0u8; LEN];
         msg[..4].copy_from_slice(&[LONG_REPORT, dev, feature, tag]);
         msg[4..4 + params.len()].copy_from_slice(params);
-        unsafe {
-            if !self.io(&mut msg, true, 500) {
+        if !self.0.io(&mut msg, true, 500) {
+            return None;
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+            let mut r = [0u8; LEN];
+            if left == 0 || !self.0.io(&mut r, false, left) {
                 return None;
             }
-            let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
-            loop {
-                let left = end.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
-                let mut r = [0u8; LEN];
-                if left == 0 || !self.io(&mut r, false, left) {
-                    return None;
-                }
-                if r[0] != LONG_REPORT || r[1] != dev {
-                    continue;
-                }
-                if r[2] == 0xff && r[3] == feature && r[4] == tag {
-                    return None; // HID++ error
-                }
-                if r[2] == feature && r[3] == tag {
-                    return r[4..].try_into().ok();
-                }
+            if r[0] != LONG_REPORT || r[1] != dev {
+                continue;
+            }
+            if r[2] == 0xff && r[3] == feature && r[4] == tag {
+                return None; // HID++ error
+            }
+            if r[2] == feature && r[3] == tag {
+                return r[4..].try_into().ok();
             }
         }
     }
@@ -178,40 +115,23 @@ fn percent_from_mv(mv: u16) -> u8 {
 /// Returns the devices read, plus the ids present but silent (asleep).
 pub fn scan() -> (Vec<Device>, Vec<String>) {
     let (mut found, mut silent) = (Vec::new(), Vec::new());
-    unsafe {
-        let mut guid = std::mem::zeroed();
-        HidD_GetHidGuid(&mut guid);
-        let mut len = 0;
-        if CM_Get_Device_Interface_List_SizeW(&mut len, &guid, null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != 0 {
-            return (found, silent);
-        }
-        let mut list = vec![0u16; len as usize + 1];
-        if CM_Get_Device_Interface_ListW(&guid, null(), list.as_mut_ptr(), len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != 0 {
-            return (found, silent);
-        }
-        let mut p = list.as_ptr();
-        while *p != 0 {
-            let path = from_wide(p);
-            let cur = p;
-            p = p.add(path.encode_utf16().count() + 1);
-            let low = path.to_lowercase();
-            let Some(pid) = low.find("vid_046d&pid_").and_then(|i| low.get(i + 13..i + 17)) else { continue };
-            let Some(hid) = Hid::open(cur) else { continue };
-            // 0xff = the device itself; 1..n = devices behind a receiver.
-            let indexes = match pid {
-                "c52b" | "c532" | "c548" => 1..=6,
-                _ if pid.starts_with("c5") => 1..=1,
-                _ => 0xff..=0xff,
-            };
-            for dev in indexes {
-                let id = format!("{low}#{dev}");
-                match hid.battery(dev) {
-                    Some((percent, charging)) => {
-                        let (name, kind) = hid.describe(dev);
-                        found.push(Device { id, name, kind, percent, charging });
-                    }
-                    None => silent.push(id),
+    for i in interfaces() {
+        let Some((0x046d, pid)) = i.ids() else { continue };
+        let Some(hid) = Hid::open(&i).and_then(Logitech::new) else { continue };
+        // 0xff = the device itself; 1..n = devices behind a receiver.
+        let indexes = match pid {
+            0xc52b | 0xc532 | 0xc548 => 1..=6,
+            0xc500..=0xc5ff => 1..=1,
+            _ => 0xff..=0xff,
+        };
+        for dev in indexes {
+            let id = format!("{}#{dev}", i.path);
+            match hid.battery(dev) {
+                Some((percent, charging)) => {
+                    let (name, kind) = hid.describe(dev);
+                    found.push(Device { id, name, kind, percent, charging });
                 }
+                None => silent.push(id),
             }
         }
     }

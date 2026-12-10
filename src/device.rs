@@ -8,6 +8,24 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Guess from a Windows category ("Input.Mouse", "Audio.Headset"...) or a product name.
+    pub fn from_text(s: &str) -> Option<Kind> {
+        let s = s.to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
+        if has(&["mouse", "deathadder", "viper", "basilisk", "naga", "mamba", "lancehead", "orochi", "cobra",
+            "atheris", "pro click", "aerox", "rival", "sensei"]) {
+            Some(Kind::Mouse)
+        } else if has(&["audio", "head", "earbud", "earphone", "buds", "pods", "kraken", "barracuda", "blackshark"]) {
+            Some(Kind::Headset)
+        } else if has(&["keyboard", "blackwidow", "deathstalker", "huntsman", "ornata", "pro type", "joro"]) {
+            Some(Kind::Keyboard)
+        } else if has(&["gaming", "controller", "gamepad"]) {
+            Some(Kind::Gamepad)
+        } else {
+            None
+        }
+    }
+
     /// Glyph code in "Segoe Fluent Icons".
     pub fn glyph(self) -> u16 {
         match self {

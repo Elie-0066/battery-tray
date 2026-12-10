@@ -1,7 +1,7 @@
 //! Bluetooth (classic and LE) battery levels, as already known by Windows.
 //! The DevQuery API wakes us when a value changes, so nothing is polled.
 
-use crate::device::{wide, Device, Kind};
+use crate::device::{from_wide, wide, Device, Kind};
 use std::ptr::{null, null_mut};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceQuery::*;
@@ -107,9 +107,17 @@ struct Group {
     class: u32,
     name: String,
     name_is_main: bool,
+    address: u64,
 }
 
-pub fn scan() -> Vec<Device> {
+/// A connected device whose battery Windows does not know.
+pub struct Connected {
+    pub address: u64,
+    pub id: String,
+    pub name: String,
+}
+
+pub fn scan() -> (Vec<Device>, Vec<Connected>) {
     let (keys, f) = (requested(), filter());
     let mut groups: Vec<Group> = Vec::new();
     unsafe {
@@ -125,7 +133,7 @@ pub fn scan() -> Vec<Device> {
             &mut objs,
         );
         if hr < 0 || objs.is_null() {
-            return Vec::new();
+            return Default::default();
         }
         for o in std::slice::from_raw_parts(objs, count as usize) {
             if o.pProperties.is_null() {
@@ -147,9 +155,16 @@ pub fn scan() -> Vec<Device> {
             });
             let g = &mut groups[i];
 
-            let connected = byte(&CONNECTED, DEVPROP_TYPE_BOOLEAN).map(|b| b != 0);
+            // Every node has a connection state, but only the main ones follow the radio link.
+            let instance = from_wide(o.pszObjectId).to_uppercase();
+            let main = instance.starts_with("BTHENUM\\DEV_") || instance.starts_with("BTHLE\\DEV_");
+            let connected = byte(&CONNECTED, DEVPROP_TYPE_BOOLEAN).filter(|_| main).map(|b| b != 0);
             if let Some(b) = connected {
                 g.connected = Some(g.connected.unwrap_or(false) || b);
+            }
+            if let Some(a) = classic_address(&instance) {
+                // This node tells whether the device itself is connected.
+                g.address = if connected == Some(true) { a } else { 0 };
             }
             if let Some(p) = byte(&BATTERY, DEVPROP_TYPE_BYTE) {
                 if p <= 100 {
@@ -171,19 +186,32 @@ pub fn scan() -> Vec<Device> {
         }
         DevFreeObjects(count, objs);
     }
-    groups
+    let mut unknown = Vec::new();
+    let devices = groups
         .into_iter()
         .filter(|g| g.connected != Some(false))
         .filter_map(|g| {
-            let percent = g.percent?;
             let id = guid_string(g.container);
+            let Some(percent) = g.percent else {
+                if g.address != 0 {
+                    unknown.push(Connected { address: g.address, id, name: g.name });
+                }
+                return None;
+            };
             let kind = kind_from_class(g.class)
-                .or_else(|| kind_from_text(&container_category(&id)))
-                .or_else(|| kind_from_text(&g.name))
+                .or_else(|| Kind::from_text(&container_category(&id)))
+                .or_else(|| Kind::from_text(&g.name))
                 .unwrap_or(Kind::Other);
             Some(Device { id, name: g.name, kind, percent, charging: false })
         })
-        .collect()
+        .collect();
+    (devices, unknown)
+}
+
+/// Bluetooth address in an id such as `BTHENUM\DEV_001122334455\...`
+fn classic_address(id: &str) -> Option<u64> {
+    let hex = id.to_uppercase().strip_prefix("BTHENUM\\DEV_")?.get(..12)?.to_string();
+    u64::from_str_radix(&hex, 16).ok()
 }
 
 /// Classic Bluetooth "Class of Device".
@@ -195,23 +223,6 @@ fn kind_from_class(cod: u32) -> Option<Kind> {
         5 if minor & 0x20 != 0 => Some(Kind::Mouse),
         5 if minor & 0x10 != 0 => Some(Kind::Keyboard),
         _ => None,
-    }
-}
-
-/// LE devices: Windows category ("Input.Mouse", "Audio.Headset"...) or, failing that, the name.
-fn kind_from_text(s: &str) -> Option<Kind> {
-    let s = s.to_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
-    if has(&["mouse"]) {
-        Some(Kind::Mouse)
-    } else if has(&["audio", "head", "ear", "buds", "pods"]) {
-        Some(Kind::Headset)
-    } else if has(&["keyboard"]) {
-        Some(Kind::Keyboard)
-    } else if has(&["gaming", "controller", "gamepad"]) {
-        Some(Kind::Gamepad)
-    } else {
-        None
     }
 }
 
@@ -247,9 +258,16 @@ mod tests {
 
     #[test]
     fn category_text() {
-        assert_eq!(kind_from_text("Input.Mouse\0Input\0"), Some(Kind::Mouse));
-        assert_eq!(kind_from_text("Audio.Headset"), Some(Kind::Headset));
-        assert_eq!(kind_from_text("Computer"), None);
+        assert_eq!(Kind::from_text("Input.Mouse\0Input\0"), Some(Kind::Mouse));
+        assert_eq!(Kind::from_text("Audio.Headset"), Some(Kind::Headset));
+        assert_eq!(Kind::from_text("Computer"), None);
+    }
+
+    #[test]
+    fn addresses() {
+        assert_eq!(classic_address(r"BTHENUM\Dev_445ECD010203\9&1"), Some(0x445ecd010203));
+        assert_eq!(classic_address(r"BTHENUM\{0000111e-0000}\x"), None);
+        assert_eq!(classic_address(r"BTHENUM\DEV_12"), None);
     }
 
     #[test]
@@ -264,6 +282,6 @@ mod tests {
     fn query_is_valid() {
         unsafe extern "system" fn cb(_: HDEVQUERY, _: *const core::ffi::c_void, _: *const DEV_QUERY_RESULT_ACTION_DATA) {}
         assert!(watch(Some(cb)));
-        println!("{:?}", scan());
+        println!("{:?}", scan().0);
     }
 }

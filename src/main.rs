@@ -6,8 +6,11 @@ mod bluetooth;
 mod config;
 mod device;
 mod draw;
+mod hid;
 mod logitech;
+mod razer_ble;
 mod settings;
+mod vendors;
 
 use config::Config;
 use device::{wide, Device, Kind};
@@ -34,7 +37,7 @@ const WM_CHANGED: u32 = WM_APP + 2; // some Bluetooth state changed
 const TIMER_DEBOUNCE: usize = 1;
 const TIMER_POLL: usize = 2;
 const TIMER_RETRY: usize = 3;
-/// Only while a Logitech device is present.
+/// Only while a device that must be asked for its battery is present.
 const POLL_MS: u32 = 5 * 60 * 1000;
 /// Missed reads before a sleeping device is considered off.
 const MAX_MISSES: u8 = 6;
@@ -55,8 +58,10 @@ static RESULT: Mutex<Option<Scan>> = Mutex::new(None);
 
 struct Scan {
     bluetooth: Vec<Device>,
-    logitech: Vec<Device>,
+    polled: Vec<Device>,
     silent: Vec<String>,
+    /// False when a slower read is still under way.
+    last: bool,
 }
 
 thread_local! {
@@ -67,7 +72,7 @@ thread_local! {
     static HOVER: Cell<bool> = const { Cell::new(false) };
     static RESCAN: Cell<bool> = const { Cell::new(false) };
     static DEVICES: RefCell<Vec<Device>> = const { RefCell::new(Vec::new()) };
-    static LOGITECH: RefCell<Vec<(Device, u8)>> = const { RefCell::new(Vec::new()) };
+    static POLLED: RefCell<Vec<(Device, u8)>> = const { RefCell::new(Vec::new()) };
     static CONFIG: Cell<Config> = const { Cell::new(Config::DEFAULT) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
@@ -131,25 +136,49 @@ fn start_scan() {
         return;
     }
     std::thread::spawn(|| {
-        let bluetooth = bluetooth::scan();
-        let (logitech, silent) = logitech::scan();
-        *RESULT.lock().unwrap() = Some(Scan { bluetooth, logitech, silent });
-        if unsafe { PostMessageW(MAIN.load(SeqCst), WM_RESULT, 0, 0) } == 0 {
-            SCANNING.store(false, SeqCst);
+        let (bluetooth, unknown) = bluetooth::scan();
+        let (mut polled, mut silent) = logitech::scan();
+        let others = vendors::scan();
+        polled.extend(others.0);
+        silent.extend(others.1);
+
+        let headsets: Vec<_> = unknown.into_iter().filter(razer_ble::is_candidate).collect();
+        if !headsets.is_empty() {
+            // Reading these takes seconds: show the rest first.
+            let waiting = headsets.iter().map(|h| h.id.clone());
+            let silent = silent.iter().cloned().chain(waiting).collect();
+            publish(Scan { bluetooth: bluetooth.clone(), polled: polled.clone(), silent, last: false });
         }
+        for h in &headsets {
+            match razer_ble::read(h) {
+                Some(d) => polled.push(d),
+                None => silent.push(h.id.clone()),
+            }
+        }
+        publish(Scan { bluetooth, polled, silent, last: true });
     });
 }
 
+fn publish(scan: Scan) {
+    let last = scan.last;
+    *RESULT.lock().unwrap() = Some(scan);
+    if unsafe { PostMessageW(MAIN.load(SeqCst), WM_RESULT, 0, 0) } == 0 && last {
+        SCANNING.store(false, SeqCst);
+    }
+}
+
 unsafe fn on_result(scan: Scan) {
-    SCANNING.store(false, SeqCst);
+    if scan.last {
+        SCANNING.store(false, SeqCst);
+    }
     let main = MAIN.load(SeqCst);
-    let devices = LOGITECH.with_borrow_mut(|known| {
+    let devices = POLLED.with_borrow_mut(|known| {
         // A sleeping mouse does not answer: keep its last value for a while.
         known.retain_mut(|(d, misses)| {
-            *misses += 1;
+            *misses += scan.last as u8;
             scan.silent.contains(&d.id) && *misses < MAX_MISSES
         });
-        known.extend(scan.logitech.into_iter().map(|d| (d, 0)));
+        known.extend(scan.polled.into_iter().map(|d| (d, 0)));
         let mut all = scan.bluetooth;
         all.extend(known.iter().map(|(d, _)| d.clone()));
         all.sort_by(|a, b| (a.kind as u8, &a.id).cmp(&(b.kind as u8, &b.id)));
@@ -165,7 +194,7 @@ unsafe fn on_result(scan: Scan) {
         redraw();
         settings::refresh();
     }
-    if RESCAN.take() {
+    if scan.last && RESCAN.take() {
         start_scan();
     }
 }
