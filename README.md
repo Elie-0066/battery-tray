@@ -26,21 +26,26 @@ Changes apply immediately and are stored in `HKCU\Software\BatteryTray`.
 | Razer Bluetooth headsets (Kraken Kitty V2 BT...) * | Razer's Bluetooth LE service | One read every 5 minutes |
 | Razer wireless mice and keyboards * | Razer USB reports | One read every 5 minutes |
 | SteelSeries Aerox, Prime and Rival 3 Wireless * | SteelSeries USB reports | One read every 5 minutes |
+| Ajazz AK820 Pro keyboard (2.4 GHz receiver) * | Vendor USB reports | One read every 5 minutes |
+| "2.4G Mouse" receivers 1EA7:0066 (Fantech Raigor...) * | Vendor USB reports | One read every 5 minutes |
 | Lamzu, WLMouse, Endgame Gear, Ajazz AJ179P and similar * | Vendor USB reports | One read every 5 minutes |
 | Other USB devices following the HID battery standard * | HID reports | One read every 5 minutes |
 
 A Bluetooth device appears if Windows itself knows its battery level, or if it is one of
 the Razer headsets above. Headsets using a proprietary USB receiver are not supported.
 
-The entries marked * were written from public protocol documentation and have not been
+The entries marked * were written from public protocol information and have not been
 tested on real hardware yet. Reports are welcome!
 
-Protocols were learned from [Solaar](https://github.com/pwr-Solaar/Solaar),
+The code here was written from scratch. Protocols were learned from [Solaar](https://github.com/pwr-Solaar/Solaar),
 [OpenRazer](https://github.com/openrazer/openrazer),
 [openrazer-win](https://github.com/Ar4ikov/openrazer-win),
 [rivalcfg](https://github.com/flozz/rivalcfg),
-[traymouse](https://github.com/giannisBFMV/traymouse) and
-[whiskerd](https://github.com/Zamiul-rashid/whiskerd).
+[traymouse](https://github.com/giannisBFMV/traymouse),
+[whiskerd](https://github.com/Zamiul-rashid/whiskerd),
+[ak820-rs](https://github.com/deddroid/ak820-rs),
+[sonix-keyboard-studio](https://github.com/donglover69/sonix-keyboard-studio) and
+[E-CN Wireless Device Battery Monitor](https://github.com/Elowyyn/E-CN-Wireless-Device-Battery-Monitor).
 
 ## Install
 

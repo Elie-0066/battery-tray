@@ -6,8 +6,9 @@
 
 use crate::device::{Device, Kind};
 use crate::hid::{interfaces, Hid, Interface};
+use std::sync::Mutex;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq)]
 enum Answer {
@@ -40,12 +41,13 @@ pub fn scan() -> (Vec<Device>, Vec<String>) {
         };
         match answer {
             Answer::Level(percent, charging) => {
-                let mut name = hid.name();
-                if name.is_empty() {
-                    name = "Wireless device".into();
-                }
+                let name = match hid.name() {
+                    n if vid == SONIX && n == "2.4G Dongle" => "Wireless keyboard".into(),
+                    n if n.is_empty() => "Wireless device".into(),
+                    n => n,
+                };
                 let kind = Kind::from_text(&name).unwrap_or(match vid {
-                    STEELSERIES | LAMZU | WLMOUSE | COMPX | ENDGAME => Kind::Mouse,
+                    STEELSERIES | LAMZU | WLMOUSE | COMPX | ENDGAME | SHARKOON => Kind::Mouse,
                     _ => Kind::Other,
                 });
                 silent.retain(|s| *s != id);
@@ -69,12 +71,14 @@ pub fn report() -> String {
             continue;
         };
         let c = &hid.caps;
+        TRACE.lock().unwrap().clear();
         let answer = if vid == 0x046d { Answer::Unknown } else { ask(&i, &hid, vid, pid) };
         out += &format!(
             "{vid:04x}:{pid:04x} {part} \"{}\" usage={:04x}/{:04x} in={} out={} feature={} {answer:?} standard={:?}\n",
             hid.name(), c.UsagePage, c.Usage, c.InputReportByteLength, c.OutputReportByteLength,
             c.FeatureReportByteLength, hid.standard_battery(),
         );
+        out += &TRACE.lock().unwrap();
     }
     out
 }
@@ -85,10 +89,25 @@ const LAMZU: u16 = 0x373e;
 const WLMOUSE: u16 = 0x36a7;
 const COMPX: u16 = 0x248a;
 const ENDGAME: u16 = 0x3367;
+const SONIX: u16 = 0x0c45;
+/// Shared by many inexpensive mice.
+const SHARKOON: u16 = 0x1ea7;
+
+/// Answers that were not understood, for the diagnostic report.
+static TRACE: Mutex<String> = Mutex::new(String::new());
+
+fn trace(r: &[u8]) {
+    let mut t = TRACE.lock().unwrap();
+    if t.len() < 600 {
+        let hex: String = r.iter().take(9).map(|b| format!("{b:02x} ")).collect();
+        *t += &format!("    got {hex}\n");
+    }
+}
 
 fn ask(i: &Interface, hid: &Hid, vid: u16, pid: u16) -> Answer {
     let (page, usage) = (hid.caps.UsagePage, hid.caps.Usage);
     let feature = hid.caps.FeatureReportByteLength;
+    let (input, output) = (hid.caps.InputReportByteLength, hid.caps.OutputReportByteLength);
     match (vid, pid) {
         (RAZER, _) if feature == 91 => razer(hid),
         (STEELSERIES, _) if i.path.contains("&mi_03") => steelseries(hid, pid),
@@ -97,6 +116,8 @@ fn ask(i: &Interface, hid: &Hid, vid: u16, pid: u16) -> Answer {
         (ENDGAME, 0x1970 | 0x1968 | 0x1982 | 0x1972 | 0x1984) if page == 0xff01 && usage == 2 && feature == 64 => {
             endgame(hid, pid != 0x1970)
         }
+        (SONIX, 0xfdfd | 0xfefe) if (page, usage) == (0xff60, 0x61) && input == 33 && output == 33 => sonix(hid),
+        (SHARKOON, 0x0066 | 0x0064) if (page, usage) == (0xffb5, 1) && input == 8 && output == 8 => sharkoon(hid),
         _ => Answer::Unknown,
     }
 }
@@ -262,9 +283,96 @@ fn endgame(hid: &Hid, cable: bool) -> Answer {
     Answer::Asleep
 }
 
+// ---------------------------------------------------------------- SONiX keyboards (Ajazz AK820 Pro...)
+
+/// Sends a report, then waits for the first answer that `parse` understands.
+fn exchange(hid: &Hid, msg: &mut [u8], ms: u64, parse: impl Fn(&[u8]) -> Option<u8>) -> Option<u8> {
+    let mut r = vec![0u8; hid.caps.InputReportByteLength as usize];
+    if !hid.io(msg, true, 500) {
+        trace(b"");
+        return None;
+    }
+    let end = Instant::now() + Duration::from_millis(ms);
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        r.fill(0);
+        if !hid.io(&mut r, false, left.as_millis() as u32) {
+            break;
+        }
+        if let Some(v) = parse(&r) {
+            return Some(v);
+        }
+        trace(&r);
+    }
+    None
+}
+
+/// Report id, then 32 bytes, the last of which is their sum.
+fn sonix_request() -> [u8; 33] {
+    let mut msg = [0u8; 33];
+    (msg[1], msg[2]) = (0x20, 0x01);
+    msg[32] = msg[1..32].iter().fold(0u8, |s, b| s.wrapping_add(*b));
+    msg
+}
+
+fn sonix_parse(r: &[u8]) -> Option<u8> {
+    (r[1..4] == [0x20, 0x01, 0x00] && (1..=100).contains(&r[4])).then_some(r[4])
+}
+
+fn sonix(hid: &Hid) -> Answer {
+    // After a while, the first request only wakes the radio up.
+    for _ in 0..3 {
+        if let Some(percent) = exchange(hid, &mut sonix_request(), 600, sonix_parse) {
+            return Answer::Level(percent, false);
+        }
+    }
+    Answer::Asleep
+}
+
+// ---------------------------------------------------------------- 1EA7 receivers (Fantech Raigor...)
+
+/// The receiver sends its whole status page, 4 bytes at a time. It also announces the
+/// level by itself when the mouse wakes up.
+fn sharkoon_parse(r: &[u8]) -> Option<u8> {
+    let level = match r {
+        [0xb5, 0x05, 0x94, 0x04, _, _, level, _] => *level,
+        [0xb5, 0x67, .., level] => *level,
+        _ => return None,
+    };
+    (1..=100).contains(&level).then_some(level)
+}
+
+fn sharkoon(hid: &Hid) -> Answer {
+    let mut msg = [0xb5, 0x05, 0, 0, 0, 0, 0, 0];
+    match exchange(hid, &mut msg, 1200, sharkoon_parse) {
+        Some(percent) => Answer::Level(percent, false),
+        None => Answer::Asleep,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sonix_messages() {
+        assert_eq!((sonix_request()[0], sonix_request()[32]), (0, 0x21));
+        let mut r = [0u8; 33];
+        r[1..5].copy_from_slice(&[0x20, 1, 0, 85]);
+        assert_eq!(sonix_parse(&r), Some(85));
+        r[4] = 0xff;
+        assert_eq!(sonix_parse(&r), None);
+        r[1] = 0x05;
+        assert_eq!(sonix_parse(&r), None);
+    }
+
+    #[test]
+    fn sharkoon_messages() {
+        assert_eq!(sharkoon_parse(&[0xb5, 5, 0x94, 4, 0x35, 9, 0x40, 0x38]), Some(64));
+        assert_eq!(sharkoon_parse(&[0xb5, 5, 0x90, 4, 0x35, 9, 0x40, 0x38]), None);
+        assert_eq!(sharkoon_parse(&[0xb5, 0x67, 1, 2, 3, 4, 9, 70]), Some(70));
+        assert_eq!(sharkoon_parse(&[0xb5, 0x67, 1, 2, 3, 4, 9, 200]), None);
+        assert_eq!(sharkoon_parse(&[0xb5]), None);
+    }
 
     #[test]
     fn razer_checksum() {

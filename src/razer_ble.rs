@@ -7,13 +7,13 @@
 use crate::bluetooth::Connected;
 use crate::device::{Device, Kind};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
-use std::sync::Mutex;
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{Result, RuntimeType, GUID};
 use windows::Devices::Bluetooth::Advertisement::*;
 use windows::Devices::Bluetooth::GenericAttributeProfile::*;
-use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
+use windows::Devices::Bluetooth::{BluetoothAddressType, BluetoothCacheMode, BluetoothLEDevice};
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 use windows_future::{AsyncStatus, IAsyncOperation};
@@ -29,6 +29,9 @@ const PREFIX: u64 = 0x445ecd;
 const GET_BATTERY: u8 = 0x21;
 const GET_CHARGING: u8 = 0x29;
 const ANSWER: u8 = 1;
+
+/// An LE address, with its type (public or random) above its 48 bits.
+type LeAddress = u64;
 
 /// LE address found last time, to avoid scanning again, and the classic address it belongs to.
 static LE_ADDRESS: AtomicU64 = AtomicU64::new(0);
@@ -64,7 +67,7 @@ pub fn is_candidate(d: &Connected) -> bool {
     d.address >> 24 == PREFIX || name.contains("razer") || name.contains("kraken")
 }
 
-/// Blocks for up to some twenty seconds.
+/// Blocks for up to a minute.
 pub fn read(d: &Connected) -> Option<Device> {
     // A headset that never answers is only asked again now and then.
     let failures = FAILURES.load(SeqCst);
@@ -117,7 +120,7 @@ fn advertised_address(data: &[u8]) -> Option<u64> {
 }
 
 /// Looks for the LE address of the headset whose classic address is given.
-fn find(classic: u64) -> Option<u64> {
+fn find(classic: u64) -> Option<LeAddress> {
     let (tx, rx) = channel();
     let watcher = BluetoothLEAdvertisementWatcher::new().ok()?;
     watcher.SetScanningMode(BluetoothLEScanningMode::Active).ok()?;
@@ -126,7 +129,8 @@ fn find(classic: u64) -> Option<u64> {
             let args = args.ok()?;
             for m in args.Advertisement()?.GetManufacturerDataByCompanyId(COMPANY)? {
                 let exact = advertised_address(&bytes(&m.Data()?)?) == Some(classic);
-                let _ = tx.send((args.BluetoothAddress()?, exact));
+                let kind = args.BluetoothAddressType()?.0 as u64;
+                let _ = tx.send((args.BluetoothAddress()? | kind << 48, exact));
             }
             Ok(())
         },
@@ -155,36 +159,59 @@ fn find(classic: u64) -> Option<u64> {
     found.or(if seen.len() == 1 { seen.pop() } else { None })
 }
 
-fn battery(address: u64) -> Option<(u8, bool)> {
-    let device = wait(BluetoothLEDevice::FromBluetoothAddressAsync(address));
-    note(format!("device opened: {}", device.is_some()));
+fn battery(address: LeAddress) -> Option<(u8, bool)> {
+    let kind = BluetoothAddressType((address >> 48) as i32);
+    let device = wait(BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(address & 0xffff_ffff_ffff, kind));
+    note(format!("device opened: {}, address type {}", device.is_some(), kind.0));
     let device = device?;
-    // The first attempt commonly fails while the link is being set up.
+
+    // Nothing is connected until something is asked: this makes Windows establish the link.
+    let session = device.BluetoothDeviceId().ok().and_then(|id| wait(GattSession::FromDeviceIdAsync(&id)));
+    if let Some(s) = &session {
+        let held = s.SetMaintainConnection(true).is_ok();
+        note(format!("session: {held}"));
+    }
+
+    let connected = || device.ConnectionStatus().is_ok_and(|s| s.0 == 1);
+    let end = Instant::now() + Duration::from_secs(5);
+    while !connected() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
     let mut result = None;
-    for _ in 0..3 {
-        let services = wait(device.GetGattServicesForUuidWithCacheModeAsync(SERVICE, BluetoothCacheMode::Uncached));
-        note(format!("services: {:?}", services.as_ref().and_then(|s| Some((s.Status().ok()?.0, s.Services().ok()?.Size().ok()?)))));
-        if let Some(service) = services.and_then(|s| s.Services().ok()?.GetAt(0).ok()) {
-            result = query(&service);
-            let _ = service.Close();
+    for attempt in 0..5 {
+        // Until the link is up, Windows successfully answers that there is nothing.
+        let mode = if attempt == 1 { BluetoothCacheMode::Cached } else { BluetoothCacheMode::Uncached };
+        let found = wait(device.GetGattServicesWithCacheModeAsync(mode));
+        let status = found.as_ref().and_then(|f| f.Status().ok()).map(|s| s.0);
+        let services: Vec<_> = found.and_then(|f| f.Services().ok()).into_iter().flatten().collect();
+        note(format!("connected: {}, status {status:?}, {} services", connected(), services.len()));
+        // The dedicated service is tried first.
+        let (first, others): (Vec<_>, Vec<_>) = services.iter().partition(|s| s.Uuid() == Ok(SERVICE));
+        result = first.into_iter().chain(others).find_map(query);
+        for s in &services {
+            let _ = s.Close();
         }
         if result.is_some() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    if let Some(s) = session {
+        let _ = s.SetMaintainConnection(false);
+        let _ = s.Close();
     }
     let _ = device.Close(); // frees the headset for other apps
     result
 }
 
 fn query(service: &GattDeviceService) -> Option<(u8, bool)> {
-    let characteristic = |id| {
-        let found = wait(service.GetCharacteristicsForUuidWithCacheModeAsync(id, BluetoothCacheMode::Uncached))?;
-        found.Characteristics().ok()?.GetAt(0).ok()
-    };
-    let (write, notify) = (characteristic(WRITE), characteristic(NOTIFY));
-    note(format!("characteristics: {} {}", write.is_some(), notify.is_some()));
-    let (write, notify) = (write?, notify?);
+    let found = wait(service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached));
+    let status = found.as_ref().and_then(|f| f.Status().ok()).map(|s| s.0);
+    let all: Vec<_> = found.and_then(|f| f.Characteristics().ok()).into_iter().flatten().collect();
+    note(format!("  service {:?}: status {status:?}, {} characteristics", service.Uuid().ok()?, all.len()));
+    let characteristic = |id| all.iter().find(|c| c.Uuid() == Ok(id));
+    let (write, notify) = (characteristic(WRITE)?, characteristic(NOTIFY)?);
     let (tx, rx) = channel();
     let handler = TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(move |_, args| {
         let _ = tx.send(bytes(&args.ok()?.CharacteristicValue()?)?);
@@ -194,11 +221,13 @@ fn query(service: &GattDeviceService) -> Option<(u8, bool)> {
     let enabled = wait(notify.WriteClientCharacteristicConfigurationDescriptorAsync(
         GattClientCharacteristicConfigurationDescriptorValue::Notify,
     ));
-    note(format!("notifications: {:?}", enabled.map(|e| e.0)));
+    note(format!("  notifications: {:?}", enabled.map(|e| e.0)));
     let mut result = None;
     if enabled == Some(GattCommunicationStatus::Success) {
-        if let Some(percent) = request(&write, &rx, GET_BATTERY, 3).filter(|p| *p <= 100) {
-            let charging = request(&write, &rx, GET_CHARGING, 1).is_some_and(|c| c != 0);
+        let percent = request(write, &rx, GET_BATTERY, 3);
+        note(format!("  battery: {percent:?}"));
+        if let Some(percent) = percent.filter(|p| *p <= 100) {
+            let charging = request(write, &rx, GET_CHARGING, 1).is_some_and(|c| c != 0);
             result = Some((percent, charging));
         }
     }
